@@ -46,7 +46,7 @@ ollama create zalo-todo-{run_name} -f Modelfile
 llama-server -m model-Q4_K_M.gguf -c 4096 --temp 0 --top-p 1
 ```
 
-Point the bot's local provider at that server. Do not put an API key in the Modelfile or in this folder.
+Point the bot's local provider at that server (`LLM_PROVIDER=local`, `LLM_BASE_URL`, `LLM_MODEL`). Qwen2.5 / Qwen3 GGUF models use native ChatML Hermes `<tool_call>` tags, which Ollama and `llama-server` parse into OpenAI `tool_calls`. For Qwen3 checkpoints, keep thinking disabled in the chat template / runtime so latency stays low. Do not put an API key in the Modelfile or in this folder.
 """
 
 
