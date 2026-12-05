@@ -69,24 +69,35 @@ def is_hhmm(value: str) -> bool:
 
 def _check_date(value: str | None, label: str) -> str | None:
     if value is None:
-        return value
-    if not is_real_date(value):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if not is_real_date(stripped):
         raise ValueError(f"{label} must be a real YYYY-MM-DD date")
-    return value
+    return stripped
 
 
 def _check_time(value: str | None, label: str) -> str | None:
     if value is None:
-        return value
-    if not is_hhmm(value):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if not is_hhmm(stripped):
         raise ValueError(f"{label} must be HH:mm from 00:00 to 23:59")
-    return value
+    return stripped
 
 
 def _reject_offsets(value: str | None) -> str | None:
-    if value is not None and has_forbidden_timestamp(value):
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if has_forbidden_timestamp(stripped):
         raise ValueError("timestamp must use +07:00 and must not use Z")
-    return value
+    return stripped
 
 
 class _Strict(BaseModel):
@@ -132,9 +143,13 @@ class DraftTaskArgs(_Strict):
     @field_validator("note")
     @classmethod
     def _note(cls, value: str | None) -> str | None:
-        if value is not None and len(value) > 300:
+        if value is None:
+            return None
+        if len(value) > 300:
             raise ValueError("note must be at most 300 characters")
-        return _reject_offsets(value)
+        if has_forbidden_timestamp(value):
+            raise ValueError("timestamp must use +07:00 and must not use Z")
+        return value
 
 
 class DraftMeetingArgs(_Strict):

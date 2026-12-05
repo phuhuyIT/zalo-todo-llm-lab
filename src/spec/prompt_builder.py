@@ -98,8 +98,6 @@ STATIC_RULES = "\n".join(
         "trước chiều là 11:30, không phải 15:00. trước trưa là 11:30.",
         "Giờ 1 đến 6 không kèm buổi là buổi chiều (13:00–18:00). Có chữ sáng thì giữ buổi sáng. 7 đến 11 là buổi sáng. 12 và 12h là 12:00. 2 rưỡi là 14:30. 2h sáng là 02:00. 2h chiều là 14:00. 9h30 sáng là 09:30. HH:mm hoặc 14h là đúng giờ đó.",
         "Thứ N tuần sau hoặc tuần tới là đúng thứ đó trong khoảng tuần sau của bảng, kể cả khi hôm nay đã là thứ đó.",
-        "due_date, start_date, và new_date phải chép YYYY-MM-DD từ dòng lịch trong hàng rào dữ liệu. Không tự cộng 7 ngày. thứ N tuần sau hoặc tuần tới là đúng ngày đó trong nhãn tuanSau. Hôm nay là Chủ Nhật thì thứ 2 tuần tới vẫn là dauTuanSau.",
-        "Câu có cả ngày và giờ thì phải gửi cả ngày lẫn giờ. draft_task có due_date và due_time. trước chiều là 11:30, không chỉ gửi 15:00 rồi bỏ ngày.",
         "Cuối tuần này là Thứ Bảy và Chủ Nhật của tuần này. Nếu hôm nay là Chủ Nhật thì Thứ Bảy là hôm qua và Chủ Nhật là hôm nay. Nếu hôm nay là Thứ Bảy thì Thứ Bảy là hôm nay và Chủ Nhật là ngày mai.",
         "Khám bệnh, bệnh viện, hoặc sức khỏe: group health. Việc gia đình: group family. Còn lại: work.",
         "gấp, khẩn, ưu tiên cao: importance high. Mặc định importance normal.",
@@ -227,6 +225,10 @@ def build_calendar(now: datetime | str) -> CalendarFacts:
     end = today + timedelta(days=13)
     tomorrow = today + timedelta(days=1)
     day_after = today + timedelta(days=2)
+    saturday = monday + timedelta(days=5)
+    sunday = monday + timedelta(days=6)
+    next_monday = monday + timedelta(days=7)
+    next_sunday = next_monday + timedelta(days=6)
     lines: list[str] = []
     cursor = monday
     while cursor <= end:
@@ -240,12 +242,20 @@ def build_calendar(now: datetime | str) -> CalendarFacts:
         if cursor < today:
             tags.append("đã qua")
         suffix = f" ({', '.join(tags)})" if tags else ""
-        lines.append(f"- {WEEKDAY_NAMES[cursor.weekday()]}{suffix}: {_iso(cursor)} (hiển thị: {_display(cursor)})")
+        week_tags: list[str] = []
+        if monday <= cursor <= sunday:
+            week_tags.append("Tuần này")
+            if cursor in {saturday, sunday}:
+                week_tags.append("Cuối tuần này")
+        elif next_monday <= cursor <= next_sunday:
+            if cursor == next_monday:
+                week_tags.append("Đầu tuần sau")
+            week_tags.append("Tuần sau")
+        week_suffix = f" [{', '.join(week_tags)}]" if week_tags else ""
+        lines.append(
+            f"- {WEEKDAY_NAMES[cursor.weekday()]}{suffix}: {_iso(cursor)} (hiển thị: {_display(cursor)}){week_suffix}"
+        )
         cursor += timedelta(days=1)
-    saturday = monday + timedelta(days=5)
-    sunday = monday + timedelta(days=6)
-    next_monday = monday + timedelta(days=7)
-    next_sunday = next_monday + timedelta(days=6)
     return CalendarFacts(
         block="\n".join(lines),
         this_saturday=_iso(saturday),
@@ -704,6 +714,16 @@ def build_prompt(
     return BuiltPrompt(system=system, user=user, nonce=token, calendar=facts)
 
 
+def join_clarify(user_text: str, clarify: Mapping[str, Any] | None) -> str:
+    """Mirror production ``joinClarify``: prepend ``source_text`` with ``\\n---\\n``."""
+    if not isinstance(clarify, Mapping):
+        return user_text
+    source_text = str(clarify.get("source_text") or "").strip()
+    if not source_text:
+        return user_text
+    return f"{source_text}\n---\n{user_text}"
+
+
 def prompt_from_case(case: Mapping[str, Any], nonce: str | None = None) -> BuiltPrompt:
     """Build a prompt from one golden-eval record."""
     dialog = case.get("dialog_state")
@@ -715,10 +735,11 @@ def prompt_from_case(case: Mapping[str, Any], nonce: str | None = None) -> Built
         elif dialog.get("type") == "clarify":
             clarify = dialog
     open_items = case.get("open_items")
+    raw_text = str(case.get("user_text") or "")
     return build_prompt(
         actor=case.get("actor") or "leader",
         now=str(case.get("clock_iso") or case.get("clock") or ""),
-        user_text=str(case.get("user_text") or ""),
+        user_text=join_clarify(raw_text, clarify),
         open_items=list(open_items) if isinstance(open_items, list) else None,
         open_tasks=list(case.get("open_tasks") or []),
         open_meetings=list(case.get("open_meetings") or []),
