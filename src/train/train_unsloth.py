@@ -10,6 +10,7 @@ import yaml
 
 from src.adapters import adapter_for, load_model_registry
 from src.adapters.base import ModelSpec
+from src.spec.tools_schema import get_scoped_tools
 
 
 def load_train_config(path: str | Path) -> dict[str, Any]:
@@ -23,7 +24,36 @@ def response_markers(spec: ModelSpec) -> tuple[str, str]:
     """Instruction and response prefixes used by Unsloth ``train_on_responses_only``."""
     if spec.adapter == "gemma":
         return "<start_of_turn>user\n", "<start_of_turn>model\n"
+    if spec.prefill_empty_think and not spec.enable_thinking:
+        return "<|im_start|>user\n", "<|im_start|>assistant\n<think>\n\n</think>\n\n"
     return "<|im_start|>user\n", "<|im_start|>assistant\n"
+
+
+def format_training_sample(
+    row: dict[str, Any],
+    spec: ModelSpec,
+    tokenizer: object | None = None,
+) -> str:
+    """Render one training row using the exact inference adapter & scoped tools."""
+    adapter = adapter_for(spec, tokenizer)
+    scoped_source = str(row.get("user_text") or row["user"])
+    tools = get_scoped_tools(scoped_source)
+    messages = [
+        {"role": "system", "content": str(row["system"])},
+        {"role": "user", "content": str(row["user"])},
+    ]
+    prompt_prefix = adapter.format_messages(messages, tools)
+    assistant_body = adapter.render_assistant(str(row["tool_name"]), dict(row["arguments"]))
+    turn_end = "<end_of_turn>\n" if spec.adapter == "gemma" else "<|im_end|>\n"
+    return f"{prompt_prefix}{assistant_body}{turn_end}"
+
+
+def rows_to_texts(
+    rows: list[dict[str, Any]],
+    spec: ModelSpec,
+    tokenizer: object | None = None,
+) -> list[dict[str, str]]:
+    return [{"text": format_training_sample(row, spec, tokenizer)} for row in rows]
 
 
 def rows_to_messages(rows: list[dict[str, Any]], spec: ModelSpec) -> list[dict[str, Any]]:
@@ -60,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _train(config: dict[str, Any], spec: ModelSpec) -> None:
-    from datasets import load_dataset
+    from datasets import Dataset, load_dataset
     from trl import SFTConfig, SFTTrainer
     from unsloth import FastLanguageModel
     from unsloth.chat_templates import train_on_responses_only
@@ -81,38 +111,53 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
         use_gradient_checkpointing=config.get("use_gradient_checkpointing", "unsloth"),
         random_state=int(config.get("seed", 42)),
     )
-    dataset = load_dataset("json", data_files=str(config["train_path"]), split="train")
-    rows = rows_to_messages([dict(row) for row in dataset], spec)
+    train_raw = load_dataset("json", data_files=str(config["train_path"]), split="train")
+    train_texts = rows_to_texts([dict(row) for row in train_raw], spec, tokenizer)
+    train_texts, dropped_train = _filter_by_length(train_texts, tokenizer, max_seq_length)
+    if dropped_train:
+        print(f"Dropped {dropped_train} train samples exceeding max_seq_length={max_seq_length}")
+    if not train_texts:
+        raise SystemExit(
+            f"All training samples exceeded max_seq_length={max_seq_length}; increase max_seq_length."
+        )
+    text_dataset = Dataset.from_list(train_texts)
 
-    def _render(batch: dict[str, Any]) -> dict[str, str]:
-        messages = batch["messages"]
-        text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=False)
-        return {"text": text}
+    eval_dataset = None
+    val_path = config.get("val_path")
+    if val_path and Path(str(val_path)).exists() and Path(str(val_path)).stat().st_size > 0:
+        val_raw = load_dataset("json", data_files=str(val_path), split="train")
+        val_texts = rows_to_texts([dict(row) for row in val_raw], spec, tokenizer)
+        val_texts, dropped_val = _filter_by_length(val_texts, tokenizer, max_seq_length)
+        if dropped_val:
+            print(f"Dropped {dropped_val} val samples exceeding max_seq_length={max_seq_length}")
+        if val_texts:
+            eval_dataset = Dataset.from_list(val_texts)
 
-    from datasets import Dataset
-
-    text_dataset = Dataset.from_list(rows).map(_render)
+    sft_kwargs: dict[str, Any] = {
+        "output_dir": str(config.get("output_dir", "outputs/qlora")),
+        "per_device_train_batch_size": int(config["per_device_train_batch_size"]),
+        "gradient_accumulation_steps": int(config["gradient_accumulation_steps"]),
+        "num_train_epochs": int(config["num_train_epochs"]),
+        "learning_rate": float(config["learning_rate"]),
+        "lr_scheduler_type": str(config["lr_scheduler_type"]),
+        "warmup_ratio": float(config["warmup_ratio"]),
+        "optim": str(config["optim"]),
+        "weight_decay": float(config.get("weight_decay", 0.0)),
+        "logging_steps": int(config.get("logging_steps", 10)),
+        "save_steps": int(config.get("save_steps", 100)),
+        "seed": int(config.get("seed", 42)),
+        "max_seq_length": max_seq_length,
+        "dataset_text_field": "text",
+        "report_to": "none",
+    }
+    if eval_dataset is not None:
+        sft_kwargs["eval_strategy"] = "epoch"
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
         train_dataset=text_dataset,
-        args=SFTConfig(
-            output_dir=str(config.get("output_dir", "outputs/qlora")),
-            per_device_train_batch_size=int(config["per_device_train_batch_size"]),
-            gradient_accumulation_steps=int(config["gradient_accumulation_steps"]),
-            num_train_epochs=int(config["num_train_epochs"]),
-            learning_rate=float(config["learning_rate"]),
-            lr_scheduler_type=str(config["lr_scheduler_type"]),
-            warmup_ratio=float(config["warmup_ratio"]),
-            optim=str(config["optim"]),
-            weight_decay=float(config.get("weight_decay", 0.0)),
-            logging_steps=int(config.get("logging_steps", 10)),
-            save_steps=int(config.get("save_steps", 100)),
-            seed=int(config.get("seed", 42)),
-            max_seq_length=max_seq_length,
-            dataset_text_field="text",
-            report_to="none",
-        ),
+        eval_dataset=eval_dataset,
+        args=SFTConfig(**sft_kwargs),
     )
     if config.get("train_on_responses_only", True):
         instruction_part, response_part = response_markers(spec)
@@ -126,6 +171,27 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     output.mkdir(parents=True, exist_ok=True)
     model.save_pretrained(output / "lora")
     tokenizer.save_pretrained(output / "lora")
+
+
+def _filter_by_length(
+    rows: list[dict[str, str]],
+    tokenizer: object,
+    max_seq_length: int,
+) -> tuple[list[dict[str, str]], int]:
+    kept: list[dict[str, str]] = []
+    dropped = 0
+    for item in rows:
+        encoded = tokenizer(item["text"], add_special_tokens=False)  # type: ignore[operator]
+        ids = encoded["input_ids"]
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        if isinstance(ids, list) and ids and isinstance(ids[0], list):
+            ids = ids[0]
+        if len(ids) <= max_seq_length:
+            kept.append(item)
+        else:
+            dropped += 1
+    return kept, dropped
 
 
 if __name__ == "__main__":
