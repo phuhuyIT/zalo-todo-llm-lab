@@ -13,7 +13,15 @@ from src.adapters.gemma_adapter import GemmaAdapter
 from src.adapters.qwen_adapter import QwenAdapter
 from src.dataset.synthesize import _training_row, build_scenarios, passes_teacher_gate, write_splits
 from src.eval.report import score_case, select_samples
-from src.eval.run_eval import clip_token_rows, context_for_eval, flatten_token_ids, generation_batch, max_prompt_tokens
+from src.eval.run_eval import (
+    chunked,
+    clip_token_rows,
+    context_for_eval,
+    flatten_token_ids,
+    generation_batch,
+    left_pad_batch,
+    max_prompt_tokens,
+)
 from src.export.export_gguf import render_local_deploy_readme, render_modelfile
 from src.spec.prompt_builder import (
     CLARIFY_RULE,
@@ -652,6 +660,17 @@ def test_synthetic_pool_is_balanced_and_gated() -> None:
         "draft_meeting",
         {"title": "Họp", "start_datetime": "2026-11-14T08:00:00Z", "start_time": "08:00"},
     )
+
+
+def test_left_pad_batch_keeps_a_real_token_at_the_end_of_every_row() -> None:
+    input_ids, mask = left_pad_batch([[1, 2, 3], [9], [4, 5]], pad_id=0)
+    assert input_ids == [[1, 2, 3], [0, 0, 9], [0, 4, 5]]
+    assert mask == [[1, 1, 1], [0, 0, 1], [0, 1, 1]]
+    assert all(row[-1] != 0 for row in input_ids)
+    single_ids, single_mask = left_pad_batch([[7, 8]], pad_id=0)
+    assert single_ids == [[7, 8]]
+    assert single_mask == [[1, 1]]
+    assert chunked(["a", "b", "c", "d", "e"], 2) == [["a", "b"], ["c", "d"], ["e"]]
 
 
 def test_gemma3_token_ids_stay_one_dimensional() -> None:

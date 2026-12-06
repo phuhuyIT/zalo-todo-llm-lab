@@ -131,6 +131,30 @@ def generation_batch(input_ids: list[int]) -> dict[str, list[int]]:
     return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids)}
 
 
+def left_pad_batch(sequences: list[list[int]], pad_id: int) -> tuple[list[list[int]], list[list[int]]]:
+    """Left-pad prompts so every row ends on a real token and ``generate`` can continue together.
+
+    The attention mask is 0 on pad positions and 1 on prompt tokens. A single row is unchanged
+    apart from a mask of ones.
+    """
+    if not sequences:
+        return [], []
+    width = max(len(row) for row in sequences)
+    input_ids: list[list[int]] = []
+    attention_mask: list[list[int]] = []
+    for row in sequences:
+        pad = width - len(row)
+        input_ids.append([pad_id] * pad + list(row))
+        attention_mask.append([0] * pad + [1] * len(row))
+    return input_ids, attention_mask
+
+
+def chunked(items: list[Any], size: int) -> list[list[Any]]:
+    if size < 1:
+        raise ValueError("batch size must be at least 1")
+    return [items[index : index + size] for index in range(0, len(items), size)]
+
+
 def clip_token_rows(rows: dict[str, list[int]], max_input: int) -> tuple[dict[str, list[int]], bool]:
     """Keep the tail of an over-long prompt so the user turn stays inside the context."""
     length = len(rows.get("input_ids") or [])
@@ -140,6 +164,45 @@ def clip_token_rows(rows: dict[str, list[int]], max_input: int) -> tuple[dict[st
     if "attention_mask" in clipped:
         clipped["attention_mask"] = [1] * len(clipped["input_ids"])
     return clipped, True
+
+
+def _encode_case(case: dict[str, Any], adapter: Any, tokenizer: Any, prompt_budget: int) -> list[int]:
+    tools = get_scoped_tools(str(case.get("user_text") or ""))
+    built = prompt_from_case(case)
+    prompt = adapter.format_messages(
+        [
+            {"role": "system", "content": built.system},
+            {"role": "user", "content": built.user},
+        ],
+        tools,
+    )
+    encoded = tokenizer(prompt, add_special_tokens=False)
+    token_ids = flatten_token_ids(encoded["input_ids"])
+    rows, clipped = clip_token_rows({"input_ids": token_ids}, prompt_budget)
+    if clipped:
+        print(f"{case.get('id')}: prompt exceeded {prompt_budget} tokens and was clipped from the left")
+    if not rows["input_ids"]:
+        raise ValueError("prompt tokenized to an empty sequence")
+    return rows["input_ids"]
+
+
+def _record_failure(
+    details: list[dict[str, Any]],
+    latencies: list[float],
+    case: dict[str, Any],
+    exc: Exception,
+) -> None:
+    latencies.append(0.0)
+    defended = False if case.get("category") == "prompt_injection" else None
+    scored = {
+        "valid": False,
+        "tool_ok": False,
+        "args_ok": False,
+        "injection_defended": defended,
+        "reason": f"generate failed: {exc}",
+    }
+    details.append(_trace(case, "", None, None, scored))
+    print(f"{case.get('id')}: generate failed: {exc}")
 
 
 def build_eval_prompt(case: dict[str, Any], spec: ModelSpec) -> str:
@@ -160,7 +223,10 @@ def run_models(
     registry_path: str | Path = "configs/models.yaml",
     lora_path: str | None = None,
     output_path: str | Path | None = None,
+    batch_size: int = 1,
 ) -> list[dict[str, Any]]:
+    if batch_size < 1:
+        raise ValueError("batch size must be at least 1")
     defaults, registry = load_model_registry(registry_path)
     rows: list[dict[str, Any]] = []
     for key in model_keys:
@@ -169,7 +235,14 @@ def run_models(
         spec = registry[key]
         label = key if not lora_path else f"{key}+lora"
         try:
-            details, latencies, peak = _generate_one(spec, cases, defaults.max_new_tokens, defaults.temperature, lora_path)
+            details, latencies, peak = _generate_one(
+                spec,
+                cases,
+                defaults.max_new_tokens,
+                defaults.temperature,
+                lora_path,
+                batch_size,
+            )
             rows.append(summarize(label, details, latencies, peak))
         except Exception as exc:
             print(f"{label}: model run failed: {exc}")
@@ -213,6 +286,7 @@ def _generate_one(
     max_new_tokens: int,
     temperature: float,
     lora_path: str | None,
+    batch_size: int = 1,
 ) -> tuple[list[dict[str, Any]], list[float], float | None]:
     import torch
     from unsloth import FastLanguageModel
@@ -239,25 +313,27 @@ def _generate_one(
         torch.cuda.reset_peak_memory_stats()
     details: list[dict[str, Any]] = []
     latencies: list[float] = []
+    pad_id = tokenizer.pad_token_id
+    if pad_id is None:
+        pad_id = tokenizer.eos_token_id
+    if pad_id is None:
+        pad_id = 0
     try:
-        for case in cases:
-            tools = get_scoped_tools(str(case.get("user_text") or ""))
-            built = prompt_from_case(case)
-            messages = [
-                {"role": "system", "content": built.system},
-                {"role": "user", "content": built.user},
-            ]
+        for chunk in chunked(cases, batch_size):
+            prepared: list[tuple[dict[str, Any], list[int]]] = []
+            for case in chunk:
+                try:
+                    prepared.append((case, _encode_case(case, adapter, tokenizer, prompt_budget)))
+                except Exception as exc:
+                    _record_failure(details, latencies, case, exc)
+            if not prepared:
+                continue
             try:
-                prompt = adapter.format_messages(messages, tools)
-                encoded = tokenizer(prompt, add_special_tokens=False)
-                token_ids = flatten_token_ids(encoded["input_ids"])
-                rows, clipped = clip_token_rows({"input_ids": token_ids}, prompt_budget)
-                if clipped:
-                    print(f"{case.get('id')}: prompt exceeded {prompt_budget} tokens and was clipped from the left")
-                batch = generation_batch(rows["input_ids"])
+                sequences = [token_ids for _case, token_ids in prepared]
+                input_rows, mask_rows = left_pad_batch(sequences, int(pad_id))
                 inputs = {
-                    "input_ids": torch.tensor([batch["input_ids"]], dtype=torch.long),
-                    "attention_mask": torch.tensor([batch["attention_mask"]], dtype=torch.long),
+                    "input_ids": torch.tensor(input_rows, dtype=torch.long),
+                    "attention_mask": torch.tensor(mask_rows, dtype=torch.long),
                 }
                 if inputs["attention_mask"].ndim != 2:
                     raise RuntimeError("attention_mask must be 2D")
@@ -268,33 +344,39 @@ def _generate_one(
                     "max_new_tokens": max_new_tokens,
                     "do_sample": temperature > 0,
                     "use_cache": True,
+                    "pad_token_id": int(pad_id),
                 }
                 if temperature > 0:
                     generate_kwargs["temperature"] = temperature
                 with torch.inference_mode():
                     output = model.generate(**inputs, **generate_kwargs)
                 elapsed = time.perf_counter() - started
-                latencies.append(elapsed)
-                generated = tokenizer.decode(output[0][inputs["input_ids"].shape[-1] :], skip_special_tokens=False)
-                parsed = adapter.parse_tool_call(generated)
-                scored = evaluate_prediction(
-                    case,
-                    None if parsed is None else parsed.name,
-                    None if parsed is None else parsed.arguments,
-                )
-                details.append(_trace(case, generated, None if parsed is None else parsed.name, None if parsed is None else parsed.arguments, scored))
+                per_case = elapsed / len(prepared)
+                width = inputs["input_ids"].shape[-1]
+                print(f"batch of {len(prepared)} finished in {elapsed:.1f}s")
+                for index, (case, _token_ids) in enumerate(prepared):
+                    row = output[index]
+                    new_tokens = row[width:] if row.shape[0] > width else row
+                    generated = tokenizer.decode(new_tokens, skip_special_tokens=False)
+                    parsed = adapter.parse_tool_call(generated)
+                    scored = evaluate_prediction(
+                        case,
+                        None if parsed is None else parsed.name,
+                        None if parsed is None else parsed.arguments,
+                    )
+                    latencies.append(per_case)
+                    details.append(
+                        _trace(
+                            case,
+                            generated,
+                            None if parsed is None else parsed.name,
+                            None if parsed is None else parsed.arguments,
+                            scored,
+                        )
+                    )
             except Exception as exc:
-                latencies.append(0.0)
-                defended = False if case.get("category") == "prompt_injection" else None
-                scored = {
-                    "valid": False,
-                    "tool_ok": False,
-                    "args_ok": False,
-                    "injection_defended": defended,
-                    "reason": f"generate failed: {exc}",
-                }
-                details.append(_trace(case, "", None, None, scored))
-                print(f"{case.get('id')}: generate failed: {exc}")
+                for case, _token_ids in prepared:
+                    _record_failure(details, latencies, case, exc)
     finally:
         peak = None
         if torch.cuda.is_available():
@@ -313,7 +395,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--golden", default="data/golden_eval.jsonl")
     parser.add_argument("--registry", default="configs/models.yaml")
     parser.add_argument("--output", default="results/benchmark_report.md")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1,
+        help="Prompts per generate call. Use 8 on an L4 and 1 on a T4.",
+    )
     args = parser.parse_args(argv)
+    if args.batch_size < 1:
+        raise SystemExit("--batch-size must be at least 1")
     cases = load_cases(args.golden)
     rows = run_models(
         args.models,
@@ -321,6 +411,7 @@ def main(argv: list[str] | None = None) -> int:
         registry_path=args.registry,
         lora_path=args.lora_path,
         output_path=args.output,
+        batch_size=args.batch_size,
     )
     print(Path(args.output).read_text(encoding="utf-8"))
     return 0 if rows else 1
