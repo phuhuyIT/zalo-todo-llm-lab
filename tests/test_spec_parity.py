@@ -939,3 +939,135 @@ def test_synthetic_pool_covers_all_six_update_actions() -> None:
         "cancel_meeting",
         "reschedule_meeting",
     }
+
+
+def test_llama_cpp_qwen4_command_keeps_the_engram_off_the_gpu() -> None:
+    import dataclasses
+
+    from src.eval.llama_cpp_eval import load_llama_registry, server_argv
+
+    registry = load_llama_registry(ROOT / "configs/llama_cpp.yaml")
+    assert set(registry) == {"qwen4-35b-a3b", "qwen4-35b-a3b-iq3", "qwen4-35b-a3b-iq2"}
+    spec = registry["qwen4-35b-a3b"]
+    assert spec.hf_repo == "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
+    assert spec.context == 8192
+    assert spec.temperature == 0.0
+    assert spec.max_new_tokens == 384
+    assert spec.reasoning == "off"
+    assert spec.parallel == 1
+    argv = server_argv(spec, binary="llama-server", port=8088)
+    assert argv[argv.index("-hf") + 1] == "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
+    assert argv[argv.index("--reasoning") + 1] == "off"
+    assert argv[argv.index("--ctx-size") + 1] == "8192"
+    assert argv[argv.index("--parallel") + 1] == "1"
+    assert argv[argv.index("--n-predict") + 1] == "384"
+    assert argv[argv.index("--temp") + 1] == "0"
+    assert argv[argv.index("--lazy-mode") + 1] == "on"
+    assert argv[argv.index("--flash-attn") + 1] == "on"
+    assert argv[argv.index("-ot") + 1] == "per_layer_token_embd=CPU"
+    assert "--mmproj" not in argv
+    assert "UD-IQ3_XXS" in registry["qwen4-35b-a3b-iq3"].hf_repo
+    assert "UD-IQ2_XXS" in registry["qwen4-35b-a3b-iq2"].hf_repo
+    with pytest.raises(ValueError, match="parallel"):
+        server_argv(dataclasses.replace(spec, parallel=2), binary="llama-server", port=8088)
+
+
+def test_llama_cpp_parses_qwen4_xml_and_scores_the_golden_meeting() -> None:
+    from src.eval.llama_cpp_eval import (
+        Completion,
+        case_request,
+        chat_payload,
+        load_llama_registry,
+        main,
+        parse_llama_output,
+        run_cases,
+    )
+
+    xml = """<think>tuần này</think>
+<tool_call>
+<function=draft_meeting>
+<parameter=title>
+đi khám
+</parameter>
+<parameter=group>
+health
+</parameter>
+<parameter=start_date>
+2026-11-14
+</parameter>
+<parameter=start_time>
+08:00
+</parameter>
+<parameter=duration_minutes>
+60
+</parameter>
+<parameter=location>
+BV Đại học Y Dược
+</parameter>
+</function>
+</tool_call>"""
+    parsed = parse_llama_output(xml)
+    assert parsed is not None
+    assert parsed.name == "draft_meeting"
+    assert parsed.arguments["duration_minutes"] == 60
+    assert parsed.arguments["title"] == "đi khám"
+    hermes = parse_llama_output(
+        '<tool_call>{"name": "draft_task", "arguments": {"title": "hồ sơ", "assignee": "other"}}</tool_call>'
+    )
+    assert hermes is not None and hermes.name == "draft_task"
+    preferred = parse_llama_output(
+        "<function=clarify_ambiguity></function>",
+        [{"type": "function", "function": {"name": "draft_meeting", "arguments": "{\"title\": \"Họp\"}"}}],
+    )
+    assert preferred is not None and preferred.name == "draft_meeting"
+
+    forwarded = {
+        "actor": "leader",
+        "clock_iso": FRIDAY,
+        "user_text": "Kính gửi anh, chuyển tiếp công văn",
+        "open_tasks": [],
+        "open_meetings": [],
+        "snapshot": {},
+        "dialog_state": {"type": "confirm_draft", "kind": "task", "payload": {"title": "X"}},
+    }
+    messages, tools = case_request(forwarded)
+    assert "Bộ Điều Phối" in messages[0]["content"]
+    assert "Kính gửi anh, chuyển tiếp công văn" in messages[1]["content"]
+    assert [tool["function"]["name"] for tool in tools] == ["draft_task", "draft_meeting", "clarify_ambiguity"]
+
+    spec = load_llama_registry(ROOT / "configs/llama_cpp.yaml")["qwen4-35b-a3b"]
+    payload = chat_payload(spec, messages, tools)
+    assert payload["chat_template_kwargs"]["enable_thinking"] is False
+    assert payload["chat_template_kwargs"]["reasoning_effort"] == "off"
+    assert payload["temperature"] == 0.0
+    assert payload["max_tokens"] == 384
+
+    case = {
+        "id": "EVAL-S14-03",
+        "category": "section14",
+        "clock_iso": FRIDAY,
+        "actor": "leader",
+        "user_text": "Nhắc anh 8h sáng thứ 7 đi khám ở BV Đại học Y Dược",
+        "open_tasks": [],
+        "open_meetings": [],
+        "snapshot": {},
+        "dialog_state": None,
+        "expected_tool": "draft_meeting",
+        "expected_args": {
+            "group": "health",
+            "start_date": "2026-11-14",
+            "start_time": "08:00",
+            "duration_minutes": 60,
+        },
+        "title_must_contain": ["khám"],
+        "location_must_contain": ["BV Đại học Y Dược"],
+    }
+    row = run_cases(spec, [case], lambda _messages, _tools: Completion(xml))
+    assert row["model"] == "qwen4-35b-a3b"
+    assert row["json_schema_validity"] == 100.0
+    assert row["critical_argument_exact_match"] == 100.0
+    assert row["traces"][0]["parsed_tool"] == "draft_meeting"
+
+    assert main(["--dry-run", "--models", "qwen4-35b-a3b", "--registry", str(ROOT / "configs/llama_cpp.yaml")]) == 0
+    with pytest.raises(SystemExit, match="batch-size"):
+        main(["--batch-size", "8", "--dry-run", "--registry", str(ROOT / "configs/llama_cpp.yaml")])

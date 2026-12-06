@@ -1,0 +1,39 @@
+# llama-server checkpoints. Qwen4 has no Unsloth bitsandbytes build, so it does not
+# belong in configs/models.yaml. The default quant is the L4 choice: UD-IQ4_XS
+# keeps about 20.5 GB of expert weights on the GPU and the 11.5 GB n-gram table
+# in system RAM. A Colab L4 reports 22.5 GiB of VRAM and 53 GiB of RAM.
+# A Colab T4 reports 15 GiB of VRAM and 12.7 GiB of RAM, which only fits the 2-bit quant.
+inference:
+  # The Unsloth eval clips at 4096. Qwen4's template adds its own tool block on
+  # top of the same calendar prompt, so this slot is 8192. The hybrid cache does
+  # not grow with that the way a dense model would.
+  context: 8192
+  temperature: 0.0
+  max_new_tokens: 384
+  top_p: 1.0
+  top_k: 20
+  min_p: 0.0
+  reasoning: "off"
+  gpu_layers: 99
+  parallel: 1
+  load_mode: mmap
+  lazy_mode: "on"
+  flash_attn: "on"
+  override_tensors:
+    - per_layer_token_embd=CPU
+
+models:
+  qwen4-35b-a3b:
+    hf_repo: unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS
+    approx_vram_gb: 20.5
+    notes: L4 zero-shot. Unsloth measured this quant at 95.2% of BF16 on its own set.
+
+  qwen4-35b-a3b-iq3:
+    hf_repo: unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS
+    approx_vram_gb: 17.2
+    notes: L4 fallback when UD-IQ4_XS does not load. About 17.2 GB of expert weights.
+
+  qwen4-35b-a3b-iq2:
+    hf_repo: unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS
+    approx_vram_gb: 11.9
+    notes: T4 smoke test only. 2-bit is too coarse to compare with Qwen3-8B 4-bit.
