@@ -22,7 +22,7 @@ from src.eval.run_eval import (
     left_pad_batch,
     max_prompt_tokens,
 )
-from src.export.export_gguf import render_local_deploy_readme, render_modelfile
+from src.export.export_gguf import gguf_save_kwargs, render_local_deploy_readme, render_modelfile
 from src.spec.prompt_builder import (
     CLARIFY_RULE,
     build_calendar,
@@ -631,6 +631,8 @@ def test_training_format_matches_eval_adapters_and_avoids_gemma2_system_role() -
 
 def test_modelfile_sets_the_local_context_window() -> None:
     text = render_modelfile()
+    assert gguf_save_kwargs("q4_k_m") == {"quantization_method": "q4_k_m"}
+    assert gguf_save_kwargs("iq4_xs")["imatrix_file"] is True
     assert "FROM ./model-Q4_K_M.gguf" in text
     assert "PARAMETER num_ctx 4096" in text
     assert "PARAMETER temperature 0" in text

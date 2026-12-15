@@ -76,10 +76,18 @@ def export_quantized(
     )
     written: list[Path] = []
     for method, label in QUANT_METHODS:
-        model.save_pretrained_gguf(str(destination), tokenizer, quantization_method=method)
-        match = _find_gguf(destination, method)
         target = destination / f"model-{label}.gguf"
-        if match is not None and match.resolve() != target.resolve():
+        match = _find_gguf(destination, method)
+        if match is None:
+            model.save_pretrained_gguf(str(destination), tokenizer, **gguf_save_kwargs(method))
+            match = _find_gguf(destination, method)
+        if match is None:
+            raise FileNotFoundError(
+                f"Unsloth finished {method} but no GGUF was found under {destination} "
+                f"or {destination.name}_gguf"
+            )
+        if match.resolve() != target.resolve():
+            target.parent.mkdir(parents=True, exist_ok=True)
             match.replace(target)
         written.append(target)
     (destination / "Modelfile").write_text(render_modelfile(), encoding="utf-8")
@@ -90,13 +98,33 @@ def export_quantized(
     return written
 
 
+def gguf_save_kwargs(method: str) -> dict[str, object]:
+    """IQ quants need an importance matrix on Unsloth 2026.12+."""
+    kwargs: dict[str, object] = {"quantization_method": method}
+    if method.lower().startswith("iq"):
+        kwargs["imatrix_file"] = True
+    return kwargs
+
+
+def _gguf_roots(destination: Path) -> list[Path]:
+    """Unsloth writes GGUFs to ``<output>_gguf``, next to the merged HF folder."""
+    sibling = destination.parent / f"{destination.name}_gguf"
+    roots: list[Path] = []
+    for path in (destination, sibling):
+        if path.exists() and path not in roots:
+            roots.append(path)
+    return roots
+
+
 def _find_gguf(directory: Path, method: str) -> Path | None:
     token = method.replace("_", "").lower()
-    matches = [
-        path
-        for path in directory.rglob("*.gguf")
-        if token in path.name.replace("_", "").replace("-", "").lower()
-    ]
+    matches: list[Path] = []
+    for root in _gguf_roots(directory):
+        matches.extend(
+            path
+            for path in root.rglob("*.gguf")
+            if token in path.name.replace("_", "").replace("-", "").lower()
+        )
     if not matches:
         return None
     return max(matches, key=lambda path: path.stat().st_mtime)
