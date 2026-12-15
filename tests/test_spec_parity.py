@@ -39,7 +39,33 @@ from src.spec.prompt_builder import (
 )
 from src.spec.tools_schema import get_scoped_tools, scoped_tool_names
 from src.spec.validator import validate_tool_call
-from src.train.train_unsloth import format_training_sample, load_train_config, response_markers
+from src.train.train_unsloth import (
+    _token_length,
+    _warmup_kwargs,
+    format_training_sample,
+    load_train_config,
+    response_markers,
+)
+
+
+class _AcceptsRatio:
+    def __init__(self, warmup_ratio: float = 0.0) -> None:
+        self.warmup_ratio = warmup_ratio
+
+
+class _AcceptsSteps:
+    def __init__(self, warmup_steps: float = 0) -> None:
+        self.warmup_steps = warmup_steps
+
+
+class _BatchTokenizer:
+    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
+        return {"input_ids": [[1, 2, 3]]}
+
+
+class _FlatTokenizer:
+    def __call__(self, text: str, add_special_tokens: bool = False) -> dict:
+        return {"input_ids": [1, 2, 3, 4]}
 
 ROOT = Path(__file__).resolve().parents[1]
 FRIDAY = "2026-11-13T16:10:00+07:00"
@@ -549,7 +575,7 @@ def test_registry_covers_qwen_and_gemma_on_a_t4() -> None:
 
 def test_train_config_is_t4_safe_and_response_masked() -> None:
     config = load_train_config(ROOT / "configs/train_qlora.yaml")
-    assert config["max_seq_length"] == 3072
+    assert config["max_seq_length"] == 8192
     assert config["load_in_4bit"] is True
     assert config["lora_r"] == 16
     assert config["lora_alpha"] == 32
@@ -557,6 +583,10 @@ def test_train_config_is_t4_safe_and_response_masked() -> None:
     assert config["per_device_train_batch_size"] == 1
     assert config["gradient_accumulation_steps"] == 8
     assert config["train_on_responses_only"] is True
+    assert _warmup_kwargs(_AcceptsRatio, 0.05) == {"warmup_ratio": 0.05}
+    assert _warmup_kwargs(_AcceptsSteps, 0.05) == {"warmup_steps": 0.05}
+    assert _token_length(_BatchTokenizer(), "abc") == 3
+    assert _token_length(_FlatTokenizer(), "abcd") == 4
     assert config["optim"] == "adamw_8bit"
     _defaults, registry = load_model_registry(ROOT / "configs/models.yaml")
     assert response_markers(registry["qwen2.5-7b"]) == ("<|im_start|>user\n", "<|im_start|>assistant\n")

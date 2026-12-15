@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -89,11 +90,25 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def _warmup_kwargs(config_cls: type, ratio: float) -> dict[str, Any]:
+    """Map the yaml warmup ratio onto whatever this transformers build accepts.
+
+    Transformers 5.15 removed ``warmup_ratio``. A float ``warmup_steps`` in
+    ``[0, 1)`` is the ratio of optimizer steps.
+    """
+    params = inspect.signature(config_cls.__init__).parameters
+    if "warmup_ratio" in params:
+        return {"warmup_ratio": ratio}
+    return {"warmup_steps": ratio}
+
+
 def _train(config: dict[str, Any], spec: ModelSpec) -> None:
-    from datasets import Dataset, load_dataset
-    from trl import SFTConfig, SFTTrainer
+    # Unsloth must be imported before trl or its patches do not apply.
+    import unsloth  # noqa: F401
     from unsloth import FastLanguageModel
     from unsloth.chat_templates import train_on_responses_only
+    from datasets import Dataset, load_dataset
+    from trl import SFTConfig, SFTTrainer
 
     max_seq_length = int(config["max_seq_length"])
     model, tokenizer = FastLanguageModel.from_pretrained(
@@ -113,13 +128,8 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     )
     train_raw = load_dataset("json", data_files=str(config["train_path"]), split="train")
     train_texts = rows_to_texts([dict(row) for row in train_raw], spec, tokenizer)
-    train_texts, dropped_train = _filter_by_length(train_texts, tokenizer, max_seq_length)
-    if dropped_train:
-        print(f"Dropped {dropped_train} train samples exceeding max_seq_length={max_seq_length}")
-    if not train_texts:
-        raise SystemExit(
-            f"All training samples exceeded max_seq_length={max_seq_length}; increase max_seq_length."
-        )
+    train_texts, dropped_train, train_lengths = _filter_by_length(train_texts, tokenizer, max_seq_length)
+    _report_lengths("train", train_lengths, dropped_train, max_seq_length)
     text_dataset = Dataset.from_list(train_texts)
 
     eval_dataset = None
@@ -127,9 +137,8 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     if val_path and Path(str(val_path)).exists() and Path(str(val_path)).stat().st_size > 0:
         val_raw = load_dataset("json", data_files=str(val_path), split="train")
         val_texts = rows_to_texts([dict(row) for row in val_raw], spec, tokenizer)
-        val_texts, dropped_val = _filter_by_length(val_texts, tokenizer, max_seq_length)
-        if dropped_val:
-            print(f"Dropped {dropped_val} val samples exceeding max_seq_length={max_seq_length}")
+        val_texts, dropped_val, val_lengths = _filter_by_length(val_texts, tokenizer, max_seq_length)
+        _report_lengths("val", val_lengths, dropped_val, max_seq_length)
         if val_texts:
             eval_dataset = Dataset.from_list(val_texts)
 
@@ -140,7 +149,6 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
         "num_train_epochs": int(config["num_train_epochs"]),
         "learning_rate": float(config["learning_rate"]),
         "lr_scheduler_type": str(config["lr_scheduler_type"]),
-        "warmup_ratio": float(config["warmup_ratio"]),
         "optim": str(config["optim"]),
         "weight_decay": float(config.get("weight_decay", 0.0)),
         "logging_steps": int(config.get("logging_steps", 10)),
@@ -150,6 +158,7 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
         "dataset_text_field": "text",
         "report_to": "none",
     }
+    sft_kwargs.update(_warmup_kwargs(SFTConfig, float(config.get("warmup_ratio", 0.0))))
     if eval_dataset is not None:
         sft_kwargs["eval_strategy"] = "epoch"
     trainer = SFTTrainer(
@@ -173,25 +182,50 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     tokenizer.save_pretrained(output / "lora")
 
 
+def _token_length(tokenizer: object, text: str) -> int:
+    encoded = tokenizer(text, add_special_tokens=False)  # type: ignore[operator]
+    ids = encoded["input_ids"]
+    if hasattr(ids, "tolist"):
+        ids = ids.tolist()
+    # A batch of one sequence comes back nested. Do not unwrap a flat id list.
+    if isinstance(ids, list) and len(ids) == 1 and isinstance(ids[0], list):
+        ids = ids[0]
+    return len(ids)
+
+
+def _report_lengths(split: str, lengths: list[int], dropped: int, max_seq_length: int) -> None:
+    if not lengths:
+        raise SystemExit(f"No {split} samples to train on.")
+    ordered = sorted(lengths)
+    median = ordered[len(ordered) // 2]
+    print(
+        f"{split} tokens: min={ordered[0]} median={median} max={ordered[-1]} "
+        f"limit={max_seq_length} dropped={dropped}/{len(lengths)}"
+    )
+    kept = len(lengths) - dropped
+    if kept == 0 or dropped / len(lengths) > 0.05:
+        raise SystemExit(
+            f"Dropped {dropped} of {len(lengths)} {split} samples over max_seq_length={max_seq_length}. "
+            f"The longest is {ordered[-1]} tokens. Set max_seq_length above that in configs/train_qlora.yaml."
+        )
+
+
 def _filter_by_length(
     rows: list[dict[str, str]],
     tokenizer: object,
     max_seq_length: int,
-) -> tuple[list[dict[str, str]], int]:
+) -> tuple[list[dict[str, str]], int, list[int]]:
     kept: list[dict[str, str]] = []
+    lengths: list[int] = []
     dropped = 0
     for item in rows:
-        encoded = tokenizer(item["text"], add_special_tokens=False)  # type: ignore[operator]
-        ids = encoded["input_ids"]
-        if hasattr(ids, "tolist"):
-            ids = ids.tolist()
-        if isinstance(ids, list) and ids and isinstance(ids[0], list):
-            ids = ids[0]
-        if len(ids) <= max_seq_length:
+        length = _token_length(tokenizer, item["text"])
+        lengths.append(length)
+        if length <= max_seq_length:
             kept.append(item)
         else:
             dropped += 1
-    return kept, dropped
+    return kept, dropped, lengths
 
 
 if __name__ == "__main__":

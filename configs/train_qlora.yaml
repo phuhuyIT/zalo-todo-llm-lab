@@ -1,6 +1,7 @@
-# Unsloth QLoRA settings that stay inside 15 GB on a Colab T4.
+# Unsloth QLoRA. Rendered tool prompts are about 4k–6k tokens, so 3072 drops
+# nearly the whole set. 8192 fits this dataset on an A100 40GB (and an L4).
 model: qwen2.5-7b
-max_seq_length: 3072
+max_seq_length: 8192
 load_in_4bit: true
 lora_r: 16
 lora_alpha: 32
