@@ -222,25 +222,33 @@ def run_models(
     *,
     registry_path: str | Path = "configs/models.yaml",
     lora_path: str | None = None,
+    compare_base: bool = False,
     output_path: str | Path | None = None,
     batch_size: int = 1,
 ) -> list[dict[str, Any]]:
     if batch_size < 1:
         raise ValueError("batch size must be at least 1")
     defaults, registry = load_model_registry(registry_path)
-    rows: list[dict[str, Any]] = []
+    targets: list[tuple[str, str | None]] = []
     for key in model_keys:
         if key not in registry:
             raise SystemExit(f"Unknown model {key}. Known: {', '.join(registry)}")
+        if lora_path and compare_base:
+            targets.append((key, None))
+            targets.append((key, lora_path))
+        else:
+            targets.append((key, lora_path))
+    rows: list[dict[str, Any]] = []
+    for key, active_lora in targets:
         spec = registry[key]
-        label = key if not lora_path else f"{key}+lora"
+        label = key if not active_lora else f"{key}+lora"
         try:
             details, latencies, peak = _generate_one(
                 spec,
                 cases,
                 defaults.max_new_tokens,
                 defaults.temperature,
-                lora_path,
+                active_lora,
                 batch_size,
             )
             rows.append(summarize(label, details, latencies, peak))
@@ -392,6 +400,11 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Benchmark Qwen and Gemma on the golden Vietnamese set.")
     parser.add_argument("--models", nargs="+", required=True)
     parser.add_argument("--lora-path", default=None)
+    parser.add_argument(
+        "--compare-base",
+        action="store_true",
+        help="When --lora-path is set, evaluate the base model before the LoRA adapter for side-by-side comparison.",
+    )
     parser.add_argument("--golden", default="data/golden_eval.jsonl")
     parser.add_argument("--registry", default="configs/models.yaml")
     parser.add_argument("--output", default="results/benchmark_report.md")
@@ -410,6 +423,7 @@ def main(argv: list[str] | None = None) -> int:
         cases,
         registry_path=args.registry,
         lora_path=args.lora_path,
+        compare_base=args.compare_base,
         output_path=args.output,
         batch_size=args.batch_size,
     )

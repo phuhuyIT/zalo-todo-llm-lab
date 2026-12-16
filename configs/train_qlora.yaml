@@ -1,6 +1,6 @@
 # Unsloth QLoRA. Rendered tool prompts are about 4k–6k tokens, so 3072 drops
 # nearly the whole set. 8192 fits this dataset on an A100 40GB (and an L4).
-model: qwen2.5-7b
+model: qwen3-8b
 max_seq_length: 8192
 load_in_4bit: true
 lora_r: 16
@@ -16,6 +16,7 @@ target_modules:
   - down_proj
 use_gradient_checkpointing: unsloth
 per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
 gradient_accumulation_steps: 8
 num_train_epochs: 3
 learning_rate: 2.0e-4
@@ -25,9 +26,10 @@ optim: adamw_8bit
 weight_decay: 0.01
 logging_steps: 10
 save_steps: 100
+save_total_limit: 2
 seed: 42
 train_path: data/train_valid.jsonl
 val_path: data/val_valid.jsonl
-output_dir: outputs/qlora
+output_dir: outputs/qwen3-8b-qlora
 # Loss is computed only on the assistant tool-call span.
 train_on_responses_only: true

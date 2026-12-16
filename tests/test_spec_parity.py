@@ -40,12 +40,27 @@ from src.spec.prompt_builder import (
 from src.spec.tools_schema import get_scoped_tools, scoped_tool_names
 from src.spec.validator import validate_tool_call
 from src.train.train_unsloth import (
+    _eval_kwargs,
     _token_length,
     _warmup_kwargs,
     format_training_sample,
     load_train_config,
     response_markers,
 )
+
+
+class _AcceptsEvalOpts:
+    def __init__(
+        self,
+        eval_strategy: str = "no",
+        per_device_eval_batch_size: int = 8,
+        eval_accumulation_steps: int | None = None,
+        prediction_loss_only: bool = False,
+    ) -> None:
+        self.eval_strategy = eval_strategy
+        self.per_device_eval_batch_size = per_device_eval_batch_size
+        self.eval_accumulation_steps = eval_accumulation_steps
+        self.prediction_loss_only = prediction_loss_only
 
 
 class _AcceptsRatio:
@@ -575,16 +590,26 @@ def test_registry_covers_qwen_and_gemma_on_a_t4() -> None:
 
 def test_train_config_is_t4_safe_and_response_masked() -> None:
     config = load_train_config(ROOT / "configs/train_qlora.yaml")
+    assert config["model"] == "qwen3-8b"
+    assert config["output_dir"] == "outputs/qwen3-8b-qlora"
     assert config["max_seq_length"] == 8192
     assert config["load_in_4bit"] is True
     assert config["lora_r"] == 16
     assert config["lora_alpha"] == 32
     assert config["lora_dropout"] == 0
     assert config["per_device_train_batch_size"] == 1
+    assert config["per_device_eval_batch_size"] == 1
+    assert config["save_total_limit"] == 2
     assert config["gradient_accumulation_steps"] == 8
     assert config["train_on_responses_only"] is True
     assert _warmup_kwargs(_AcceptsRatio, 0.05) == {"warmup_ratio": 0.05}
     assert _warmup_kwargs(_AcceptsSteps, 0.05) == {"warmup_steps": 0.05}
+    assert _eval_kwargs(_AcceptsEvalOpts, config) == {
+        "eval_strategy": "epoch",
+        "per_device_eval_batch_size": 1,
+        "eval_accumulation_steps": 1,
+        "prediction_loss_only": True,
+    }
     assert _token_length(_BatchTokenizer(), "abc") == 3
     assert _token_length(_FlatTokenizer(), "abcd") == 4
     assert config["optim"] == "adamw_8bit"
@@ -1103,3 +1128,87 @@ BV Đại học Y Dược
     assert main(["--dry-run", "--models", "qwen4-35b-a3b", "--registry", str(ROOT / "configs/llama_cpp.yaml")]) == 0
     with pytest.raises(SystemExit, match="batch-size"):
         main(["--batch-size", "8", "--dry-run", "--registry", str(ROOT / "configs/llama_cpp.yaml")])
+
+
+def test_run_models_compare_base_runs_origin_and_lora(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from src.eval import run_eval
+
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_generate_one(spec, cases, max_new_tokens, temperature, lora_path, batch_size=1):
+        del max_new_tokens, temperature, batch_size
+        calls.append((spec.repo_id, lora_path))
+        ok = lora_path is not None
+        details = [
+            {
+                "id": case["id"],
+                "user_text": case["user_text"],
+                "expected_tool": case["expected_tool"],
+                "expected_args": case["expected_args"],
+                "raw_output": "<tool_call>{}</tool_call>",
+                "parsed_tool": case["expected_tool"],
+                "parsed_args": case["expected_args"] if ok else {},
+                "valid": True,
+                "tool_ok": True,
+                "args_ok": ok,
+                "injection_defended": None,
+                "reason": "ok" if ok else "argument mismatch",
+            }
+            for case in cases
+        ]
+        return details, [0.5], 6.0 if lora_path is None else 6.2
+
+    monkeypatch.setattr(run_eval, "_generate_one", fake_generate_one)
+    cases = [
+        {
+            "id": "C-1",
+            "user_text": "Nhắc anh 8h sáng mai họp",
+            "expected_tool": "draft_meeting",
+            "expected_args": {"start_time": "08:00"},
+        }
+    ]
+
+    report_path = tmp_path / "cmp.md"
+    rows = run_eval.run_models(
+        ["qwen3-8b"],
+        cases,
+        registry_path=ROOT / "configs/models.yaml",
+        lora_path="outputs/qwen3-8b-qlora/lora",
+        compare_base=True,
+        output_path=report_path,
+    )
+    assert [row["model"] for row in rows] == ["qwen3-8b", "qwen3-8b+lora"]
+    assert [lora for _repo, lora in calls] == [None, "outputs/qwen3-8b-qlora/lora"]
+    report_text = report_path.read_text(encoding="utf-8")
+    assert "| qwen3-8b |" in report_text
+    assert "| qwen3-8b+lora |" in report_text
+    traces = [
+        json.loads(line)
+        for line in run_eval.trace_path_for(report_path).read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert [trace["model"] for trace in traces] == ["qwen3-8b", "qwen3-8b+lora"]
+
+    calls.clear()
+    base_only = run_eval.run_models(
+        ["qwen3-8b"],
+        cases,
+        registry_path=ROOT / "configs/models.yaml",
+        lora_path=None,
+        compare_base=True,
+    )
+    assert [row["model"] for row in base_only] == ["qwen3-8b"]
+    assert len(calls) == 1
+
+
+def test_colab_notebook_targets_qwen3_8b_pipeline() -> None:
+    notebook_path = ROOT / "notebooks" / "colab_runner.ipynb"
+    nb = json.loads(notebook_path.read_text(encoding="utf-8"))
+    sources = ["".join(cell.get("source") or []) for cell in nb.get("cells") or []]
+    joined = "\n".join(sources)
+    assert nb["nbformat"] == 4
+    assert any("src.dataset.compile_agent_data" in src and "--min-count" in src for src in sources)
+    assert any("src.train.train_unsloth" in src and "qwen3-8b" in src for src in sources)
+    assert any("src.eval.run_eval" in src and "qwen3-8b" in src and "--compare-base" in src for src in sources)
+    assert any("src.export.export_gguf" in src and "qwen3-8b" in src for src in sources)
+    assert "/content/drive/MyDrive/zalo-todo-models/qwen3-8b-qlora" in joined

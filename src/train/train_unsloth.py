@@ -78,9 +78,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="QLoRA fine-tune a registry model on the gated tool-call set.")
     parser.add_argument("--config", default="configs/train_qlora.yaml")
     parser.add_argument("--model", default=None, help="Registry key. Overrides the config model.")
+    parser.add_argument("--output-dir", default=None, help="Overrides the config output_dir.")
     parser.add_argument("--registry", default="configs/models.yaml")
     args = parser.parse_args(argv)
     config = load_train_config(args.config)
+    if args.output_dir:
+        config["output_dir"] = args.output_dir
     model_key = str(args.model or config["model"])
     _defaults, registry = load_model_registry(args.registry)
     if model_key not in registry:
@@ -100,6 +103,22 @@ def _warmup_kwargs(config_cls: type, ratio: float) -> dict[str, Any]:
     if "warmup_ratio" in params:
         return {"warmup_ratio": ratio}
     return {"warmup_steps": ratio}
+
+
+def _eval_kwargs(config_cls: type, config: dict[str, Any]) -> dict[str, Any]:
+    """Keep epoch-end evaluation at batch size 1 without retaining full logits."""
+    params = inspect.signature(config_cls.__init__).parameters
+    kwargs: dict[str, Any] = {
+        "eval_strategy": "epoch",
+        "per_device_eval_batch_size": int(
+            config.get("per_device_eval_batch_size", config["per_device_train_batch_size"])
+        ),
+    }
+    if "eval_accumulation_steps" in params:
+        kwargs["eval_accumulation_steps"] = int(config.get("eval_accumulation_steps", 1))
+    if "prediction_loss_only" in params:
+        kwargs["prediction_loss_only"] = True
+    return kwargs
 
 
 def _train(config: dict[str, Any], spec: ModelSpec) -> None:
@@ -159,8 +178,11 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
         "report_to": "none",
     }
     sft_kwargs.update(_warmup_kwargs(SFTConfig, float(config.get("warmup_ratio", 0.0))))
+    sft_params = inspect.signature(SFTConfig.__init__).parameters
+    if config.get("save_total_limit") is not None and "save_total_limit" in sft_params:
+        sft_kwargs["save_total_limit"] = int(config["save_total_limit"])
     if eval_dataset is not None:
-        sft_kwargs["eval_strategy"] = "epoch"
+        sft_kwargs.update(_eval_kwargs(SFTConfig, config))
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
