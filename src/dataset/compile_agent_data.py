@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from src.spec.prompt_builder import (
+    STOPWORDS,
     WEEKDAY_NAMES,
     build_calendar,
     join_clarify,
@@ -56,7 +57,12 @@ MIN_DISTINCT_MONTHS = 4
 MAX_SINGLE_MONTH_PCT = 35.0
 MIN_ACTOR_PCT = 35.0
 LEAKAGE_JACCARD_THRESHOLD = 0.85
+MAX_MASKED_TEXT_REUSE = 2
+MIN_NON_FIRST_UPDATE_PCT = 40.0
+MIN_MASKED_4GRAM_RATIO = 0.35
 
+_SERIAL_PLACEHOLDER_RE = re.compile(r"\b[A-Z]{2,4}\d{4,}\b")
+_TEMPLATE_MAU_SO_RE = re.compile(r"\bmẫu\s*số\s*\d+\b", re.IGNORECASE)
 _CLOCK_OFFSET_RE = re.compile(r"\+07:00$")
 _NUMERIC_DATE_RE = re.compile(r"\b\d{1,2}[/-]\d{1,2}(?:[/-]\d{2,4})?\b")
 _DATE_EXPR_RE = re.compile(
@@ -121,6 +127,33 @@ def _count_time_expressions(text: str) -> int:
     return len(_TIME_EXPR_RE.findall(text))
 
 
+def _mask_digits(text: str) -> str:
+    return re.sub(r"\d+", "#", strip_vi(text))
+
+
+def _grounding_corpus(combined_text: str, confirm: Mapping[str, Any] | None) -> str:
+    parts = [re.sub(r"\bp\.\s*", "phong ", strip_vi(combined_text))]
+    if isinstance(confirm, Mapping) and isinstance(confirm.get("payload"), Mapping):
+        payload_text = strip_vi(json.dumps(confirm["payload"], ensure_ascii=False))
+        parts.append(re.sub(r"\bp\.\s*", "phong ", payload_text))
+    return " ".join(parts)
+
+
+def _content_tokens(text: str) -> list[str]:
+    tokens = [t for t in re.findall(r"[a-z0-9]+", strip_vi(text)) if len(t) >= 2 and t not in STOPWORDS]
+    if not tokens:
+        tokens = [t for t in re.findall(r"[a-z0-9]+", strip_vi(text)) if t not in STOPWORDS]
+    return tokens
+
+
+def _grounded_hits(tokens: list[str], corpus_text: str) -> int:
+    return sum(
+        1
+        for tok in tokens
+        if re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", corpus_text) is not None
+    )
+
+
 def load_golden_reference(golden_path: Path | None) -> tuple[set[str], list[tuple[str, set[str]]]]:
     """Load normalized golden user texts and token sets for anti-leakage checks."""
     exact: set[str] = set()
@@ -181,6 +214,7 @@ def validate_record(
     *,
     seen_ids: set[str] | None = None,
     seen_texts: set[str] | None = None,
+    seen_masked: Counter[str] | None = None,
     golden_exact: set[str] | None = None,
     golden_tokens: list[tuple[str, set[str]]] | None = None,
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -373,6 +407,10 @@ def validate_record(
                     )
 
     is_fresh_create = dialog is None or cleaned_args.get("intent") == "replace"
+    grounding_corpus = _grounding_corpus(combined_text, confirm)
+    if _SERIAL_PLACEHOLDER_RE.search(user_text) or _TEMPLATE_MAU_SO_RE.search(user_text):
+        errors.append("user_text contains banned synthetic serial placeholder")
+
     if tool_name == "draft_task":
         if is_fresh_create:
             if not str(cleaned_args.get("title") or "").strip():
@@ -380,8 +418,14 @@ def validate_record(
             if cleaned_args.get("assignee") not in {"self", "other", "unassigned"}:
                 errors.append("fresh draft_task requires 'assignee'")
         note_val = str(cleaned_args.get("note") or "").strip()
-        if note_val and strip_vi(note_val) == strip_vi(user_text):
-            errors.append("draft_task 'note' must not copy raw user_text verbatim")
+        if note_val:
+            if strip_vi(note_val) == strip_vi(user_text):
+                errors.append("draft_task 'note' must not copy raw user_text verbatim")
+            else:
+                note_tokens = _content_tokens(note_val)
+                hits = _grounded_hits(note_tokens, grounding_corpus)
+                if not note_tokens or hits < 1 or hits * 2 < len(note_tokens):
+                    errors.append(f"ungrounded 'note': {note_val!r}")
 
     if tool_name == "draft_meeting":
         if is_fresh_create:
@@ -398,8 +442,20 @@ def validate_record(
             if not str(cleaned_args["start_datetime"]).startswith(prefix):
                 errors.append(f"start_datetime {cleaned_args['start_datetime']!r} does not match {prefix!r}")
         note_val = str(cleaned_args.get("note") or "").strip()
-        if note_val and strip_vi(note_val) == strip_vi(user_text):
-            errors.append("draft_meeting 'note' must not copy raw user_text verbatim")
+        if note_val:
+            if strip_vi(note_val) == strip_vi(user_text):
+                errors.append("draft_meeting 'note' must not copy raw user_text verbatim")
+            else:
+                note_tokens = _content_tokens(note_val)
+                hits = _grounded_hits(note_tokens, grounding_corpus)
+                if not note_tokens or hits < 1 or hits * 2 < len(note_tokens):
+                    errors.append(f"ungrounded 'note': {note_val!r}")
+        loc_val = str(cleaned_args.get("location") or "").strip()
+        if loc_val:
+            loc_tokens = _content_tokens(loc_val)
+            hits = _grounded_hits(loc_tokens, grounding_corpus)
+            if not loc_tokens or hits < 1 or hits * 4 < len(loc_tokens) * 3:
+                errors.append(f"ungrounded 'location': {loc_val!r}")
 
     if tool_name == "propose_update":
         code = str(cleaned_args.get("item_code") or "")
@@ -457,6 +513,9 @@ def validate_record(
     norm_text = strip_vi(user_text)
     if seen_texts is not None and norm_text in seen_texts:
         errors.append("duplicate normalized user_text")
+    masked_text = _mask_digits(user_text)
+    if seen_masked is not None and seen_masked[masked_text] >= MAX_MASKED_TEXT_REUSE:
+        errors.append(f"digit-masked template reused >= {MAX_MASKED_TEXT_REUSE} times")
     if golden_exact and norm_text in golden_exact:
         errors.append("exact user_text match found in golden_eval.jsonl")
     if golden_tokens:
@@ -475,6 +534,8 @@ def validate_record(
         seen_ids.add(rec_id)
     if seen_texts is not None:
         seen_texts.add(norm_text)
+    if seen_masked is not None:
+        seen_masked[masked_text] += 1
 
     record["arguments"] = cleaned_args
     return record, []
@@ -604,6 +665,7 @@ def audit_dataset(records: list[Mapping[str, Any]], *, min_count: int = 500) -> 
         "propose_update.omit_new_date_or_time": 0,
         "propose_update.multi_item_snapshot": 0,
         "propose_update.m6_location_match": 0,
+        "propose_update.non_first_item_code": 0,
         "query_schedule.target=all": 0,
         "query_schedule.target=tasks": 0,
         "query_schedule.target=meetings": 0,
@@ -634,6 +696,8 @@ def audit_dataset(records: list[Mapping[str, Any]], *, min_count: int = 500) -> 
 
     ngram_counts: Counter[str] = Counter()
     total_ngrams = 0
+    masked_ngram_counts: Counter[str] = Counter()
+    total_masked_ngrams = 0
 
     for rec in records:
         tool = str(rec["tool_name"])
@@ -690,6 +754,8 @@ def audit_dataset(records: list[Mapping[str, Any]], *, min_count: int = 500) -> 
                 checks["propose_update.multi_item_snapshot"] += 1
             if "M6" in snapshot:
                 checks["propose_update.m6_location_match"] += 1
+            if str(args.get("item_code") or "") not in {"T1", "M1"}:
+                checks["propose_update.non_first_item_code"] += 1
 
         if tool == "query_schedule":
             tgt = str(args.get("target") or "")
@@ -733,11 +799,30 @@ def audit_dataset(records: list[Mapping[str, Any]], *, min_count: int = 500) -> 
             ngram_counts[gram] += 1
             total_ngrams += 1
 
+        masked_words = re.findall(r"[a-z0-9#]+", _mask_digits(text))
+        for i in range(max(0, len(masked_words) - 3)):
+            m_gram = " ".join(masked_words[i : i + 4])
+            masked_ngram_counts[m_gram] += 1
+            total_masked_ngrams += 1
+
     for key, cnt in checks.items():
         if cnt < 1:
             gate_failures.append(f"missing required feature coverage: {key} (count=0)")
 
+    update_total = cat_counts.get("propose_update", 0)
+    if update_total > 0:
+        non_first_pct = 100.0 * checks["propose_update.non_first_item_code"] / update_total
+        if non_first_pct < MIN_NON_FIRST_UPDATE_PCT:
+            gate_failures.append(
+                f"propose_update non-first item_code share {non_first_pct:.1f}% < {MIN_NON_FIRST_UPDATE_PCT:.1f}%"
+            )
+
     unique_4gram_ratio = (len(ngram_counts) / total_ngrams) if total_ngrams else 1.0
+    masked_unique_4gram_ratio = (len(masked_ngram_counts) / total_masked_ngrams) if total_masked_ngrams else 1.0
+    if total > 0 and masked_unique_4gram_ratio < MIN_MASKED_4GRAM_RATIO:
+        gate_failures.append(
+            f"digit-masked unique 4-gram ratio {masked_unique_4gram_ratio:.3f} < {MIN_MASKED_4GRAM_RATIO:.2f}"
+        )
 
     return {
         "total_valid": total,
@@ -750,7 +835,9 @@ def audit_dataset(records: list[Mapping[str, Any]], *, min_count: int = 500) -> 
         "slice_counts": dict(slice_counts.most_common()),
         "feature_checks": checks,
         "unique_4gram_ratio": unique_4gram_ratio,
+        "masked_unique_4gram_ratio": masked_unique_4gram_ratio,
         "top_4grams": ngram_counts.most_common(10),
+        "top_masked_4grams": masked_ngram_counts.most_common(10),
     }
 
 
@@ -764,6 +851,7 @@ def render_audit_report(audit: Mapping[str, Any], rejection_errors: list[str]) -
         f"- **Rejected records:** {len(rejection_errors)}",
         f"- **Strict coverage status:** {'PASS' if audit['passed_strict_coverage'] else 'FAIL'}",
         f"- **Unique 4-gram ratio:** {audit['unique_4gram_ratio']:.3f}",
+        f"- **Digit-masked unique 4-gram ratio:** {audit['masked_unique_4gram_ratio']:.3f}",
         "",
         "## Category Distribution",
         "",
@@ -801,6 +889,11 @@ def render_audit_report(audit: Mapping[str, Any], rejection_errors: list[str]) -
     if audit["top_4grams"]:
         lines.extend(["", "## Top Repeated 4-Grams", "", "| 4-Gram | Count |", "|---|---:|"])
         for gram, cnt in audit["top_4grams"]:
+            lines.append(f"| `{gram}` | {cnt} |")
+
+    if audit.get("top_masked_4grams"):
+        lines.extend(["", "## Top Repeated Masked 4-Grams", "", "| Masked 4-Gram | Count |", "|---|---:|"])
+        for gram, cnt in audit["top_masked_4grams"]:
             lines.append(f"| `{gram}` | {cnt} |")
 
     if rejection_errors:
@@ -843,6 +936,7 @@ def main(argv: list[str] | None = None) -> int:
 
     seen_ids: set[str] = set()
     seen_texts: set[str] = set()
+    seen_masked: Counter[str] = Counter()
     valid_records: list[dict[str, Any]] = []
     rejection_errors: list[str] = list(load_errors)
 
@@ -851,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
             raw_rec,
             seen_ids=seen_ids,
             seen_texts=seen_texts,
+            seen_masked=seen_masked,
             golden_exact=golden_exact,
             golden_tokens=golden_tokens,
         )
@@ -873,7 +968,11 @@ def main(argv: list[str] | None = None) -> int:
         f"{len(rejection_errors)} errors, strict_coverage={'PASS' if audit['passed_strict_coverage'] else 'FAIL'}."
     )
     if rejection_errors:
-        for err in rejection_errors[:20]:
+        err_types = Counter(err.split(": ", 1)[1] if ": " in err else err for err in rejection_errors)
+        print("Error summary (top 10):", file=sys.stderr)
+        for msg, cnt in err_types.most_common(10):
+            print(f"  [{cnt}x] {msg}", file=sys.stderr)
+        for err in rejection_errors[:30]:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
 

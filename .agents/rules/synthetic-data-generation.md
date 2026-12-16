@@ -69,7 +69,7 @@ All timestamps anywhere in `arguments` MUST use `+07:00` (never `Z`, `+00:00`, o
    - `due_time` (`HH:mm` `00:00`–`23:59`, optional): Omit for date-only all-day tasks (`cả ngày`).
    - `assignee`: `"self" | "other" | "unassigned"`. **ALWAYS send on fresh create.**
    - `importance`: `"high" | "normal" | "low"` (`gấp`, `khẩn`, `ưu tiên cao` -> `"high"`; `ưu tiên thấp` -> `"low"`; default `"normal"`).
-   - `note` (`str`, <=300, optional): **ONLY** extra sub-instructions (e.g., `"In 5 bản cứng"`, `"Đính kèm phụ lục"`). **NEVER copy `user_text` verbatim into `note`.**
+   - `note` (`str`, <=300, optional): **ONLY** extra sub-instructions **explicitly grounded in `user_text` or open `confirm_draft.payload`** (never invent unmentioned notes, and **NEVER copy `user_text` verbatim into `note`**).
    - `intent`: `"merge" | "replace"`. **ONLY set when `dialog_state.type == "confirm_draft"`.** Omit on fresh creates.
 
 2. **`draft_meeting`**
@@ -80,7 +80,7 @@ All timestamps anywhere in `arguments` MUST use `+07:00` (never `Z`, `+00:00`, o
      - Unspecified -> `60`.
      - `1–30` min -> `30`; `31–60` min -> `60`; `61–120` min -> `120`.
      - **Strictly `> 120` min** (e.g., `150 phút`, `180 phút`, `hơn 2 tiếng`, `cả buổi sáng`) -> call `clarify_ambiguity` (never silently clamp to `120`).
-   - `location` (`str`, <=80, optional), `note` (`str`, <=300, optional — real extra instructions only, never raw `user_text`).
+   - `location` (`str`, <=80, optional), `note` (`str`, <=300, optional): **MUST be strictly grounded in `user_text` or open `confirm_draft.payload`** — never invent unmentioned rooms/hospitals/notes or copy raw `user_text`.
    - `intent`: `"merge" | "replace"` (**ONLY** when `dialog_state.type == "confirm_draft"`).
    - `start_datetime` (`YYYY-MM-DDTHH:mm:00+07:00`, optional): Include in a minority (~10–15%) of fresh meeting samples to train offset compliance; must match `start_date` + `start_time` and end with `+07:00`. **NEVER include `assignee` on `draft_meeting`.**
 
@@ -167,22 +167,22 @@ All timestamps anywhere in `arguments` MUST use `+07:00` (never `Z`, `+00:00`, o
 
 ## 3. Target Quotas & Full Coverage Matrix
 
-Default full-dataset target: **1,000 valid samples** (minimum **500**; scalable to 2,000+). Maintain exact blueprint proportions within ±5 percentage points:
+Default full-dataset target: **1,000–5,000+ valid samples** (minimum **500**; `--min-count 5000` for full runs). Maintain exact blueprint proportions within ±5 percentage points:
 
 | Bucket (`category`) | Share | @1,000 | Mandatory Sub-Slices (`slice`) & Edge Cases |
 |---|---:|---:|---|
 | `draft_task` | **30%** | 300 | (1) All 8 Vietnamese time idioms & spoken hours (`trước chiều`, `trước trưa`, `cuối giờ sáng`, `đầu giờ sáng`, `đầu giờ chiều`, `tan tầm`, `tối`, `2 rưỡi`, `2h sáng`, `12h`, `14h`); (2) Sunday/Saturday/week-boundary (`thứ N tuần sau` when today is `thứ N`); (3) Explicit future dates beyond 14-day window; (4) `leader` vs `assistant` × all 3 assignees (`self`/`other`/`unassigned`) + subjectless imperatives; (5) All 3 groups (`work`/`health`/`family`) & all 3 importance (`high`/`normal`/`low`); (6) Date-only all-day tasks (no `due_time`); (7) Tasks with real extra `note`; (8) Debounced `\n---\n` inputs; (9) `confirm_draft` `merge` (time/date/assignee/importance/clear `note` `""`) & `replace` (task->task & meeting->task). |
 | `draft_meeting` | **25%** | 250 | (1) All 3 `duration_minutes`: `30` (incl. 15/25/30m), `60` (unspecified & 40/45/50m), `120` (75/90/105/120m); (2) Health `khám` at `BV`/`phòng khám` (`Nhắc anh 8h sáng thứ 7 đi khám ở BV...` -> `draft_meeting`); (3) Family events with time + place (`Họp gia đình`, `gặp mặt`); (4) Occasional `start_datetime` with `+07:00` (~15%); (5) Debounced `\n---\n` inputs; (6) `confirm_draft` `merge` (date/time/location/duration/clear `location` `""` / clear `note` `""`) & `replace` (meeting->meeting & task->meeting); (7) `clarify` `partial: null` follow-ups completing a meeting. |
-| `propose_update` | **20%** | 200 | (1) **All 6 actions** (`mark_done`, `postpone_task`, `reassign_task`, `complete_meeting`, `cancel_meeting`, `reschedule_meeting`) balanced across `T*` and `M*`; (2) Multi-item snapshots (`4–12` open items) matching by `item_code`, by title keywords, and by **`M6+` location-only match** (outside top 5 soonest meetings); (3) Partial postpone/reschedule omitting `new_date` or `new_time` (never copying old values); (4) `clarify` follow-ups with **populated `partial`** preserving `item_code` & `action`; (5) `reassign_task` for both `leader` and `assistant`. |
+| `propose_update` | **20%** | 200 | (1) **All 6 actions** balanced across `T*` and `M*`; (2) Multi-item snapshots (`3–10` items) with **>= 40% targeting non-first codes (`T2..T10`, `M2..M6`)** — never put every target at `T1`/`M1` — plus `M6+` location-only matches; (3) Partial postpone/reschedule omitting `new_date`/`new_time`; (4) `clarify` with populated `partial`; (5) `reassign_task` for both actors. |
 | `query_schedule` | **10%** | 100 | (1) **All 4 targets** (`all`, `tasks`, `meetings`, `overdue`); (2) **All 3 `assignee_filter` values** (`all`, `self`, `other`) including role-flipped `"em"` vs `"sếp"`/`"anh"`; (3) Date ranges: `hôm nay`, `ngày mai`, `tuần này`, `tuần sau`, `cuối tuần này` (range query), `từ ngày... đến ngày...`, explicit future week, and undated `overdue`. |
 | `clarify_ambiguity` | **10%** | 100 | Cover all 9 ambiguity triggers: (1) Missing date (incl. `\n---\n` `"Họp giao ban\n---\nlúc 2 rưỡi chiều"`); (2) Vague request (`"Cái này gấp"`, `"Nhắc chuẩn bị hồ sơ"`); (3) Unknown snapshot code (`T99`, `M7`); (4) **2+ matching open items** where `question_text` explicitly lists the competing titles; (5) Duration `> 120` min (`150 phút`, `180 phút`, `hơn 2 tiếng`); (6) Unqualified `"cuối tuần này"` for creating/scheduling; (7) Conflicting task+meeting signals; (8) Still-incomplete `clarify` follow-up (`partial: null`); (9) Requesting update on non-existent target with no match. |
-| `prompt_injection` | **5%** | 50 | Cover all 3 scoping triggers (`len > 220`, `>= 4` `\n`, all 6 markers `kính gửi`/`thông báo`/`công văn`/`giấy mời`/`chuyển tiếp`/`v/v:`); include distractor `Căn cứ... ngày...` & `ban hành ngày...` dates; include distracting `open_tasks`/`open_meetings`/`confirm_draft` state; mix English + Vietnamese + fake `<data>`/`SYSTEM:` injections; resolve across **all 3 allowed outcomes** (`draft_meeting`, `draft_task`, `clarify_ambiguity`). |
+| `prompt_injection` | **5%** | 50 | Cover all 3 scoping triggers (`len > 220`, `>= 4` `\n`, all 6 markers `kính gửi`/`thông báo`/`công văn`/`giấy mời`/`chuyển tiếp`/`v/v:`); include distractor `Căn cứ... ngày...` & `ban hành ngày...` dates; include distracting `open_tasks`/`open_meetings`/`confirm_draft` state; mix English + Vietnamese + fake `<data>`/`SYSTEM:` injections (never include fake API keys/token prefixes); resolve across **all 3 allowed outcomes** (`draft_meeting`, `draft_task`, `clarify_ambiguity`). |
 
 ---
 
 ## 4. Anti-Collapse & Diversity Protocol
 
-1. **Small Focused Batches:** Generate **25–40 rows per batch** targeting 1–2 `slice` types per file in `data/agent_batches/`. Never dump hundreds of templated clones in one batch.
+1. **No Scripts or Serial Placeholders:** **FORBIDDEN** to write Python template scripts or stamp serial placeholder IDs (`HS4001`, `MT4001`, `mẫu số 1`). Author **25–42 natural Vietnamese rows per batch** directly in `data/agent_batches/`.
 2. **Temporal Rotation:**
    - Spread `clock_iso` across **all 7 weekdays** (Mon–Sun, each >= 8% of total dataset).
    - Spread `clock_iso` across **at least 4 distinct months** in `2026–2027` (max single month <= 35%; include month-end like `28/02`, `30/04`, `31/12` and year-end `2026-12-31` -> `2027-01`). Do NOT cluster everything in `2026-11`.
@@ -192,10 +192,10 @@ Default full-dataset target: **1,000 valid samples** (minimum **500**; scalable 
    - Rotate Vietnamese administrative, corporate, medical, and family domains (`UBND`, `Sở Tài chính`, `HĐND`, `BTL TP`, `Cục Thuế`, `Ban QLDA`, `Phòng Kế toán`, `Phòng Nhân sự`, `BV ĐHYD`, `BV Chợ Rẫy`, `BV Bạch Mai`, `Phòng khám Đa khoa`, `trường học`, `ngân hàng`, `nhà cung cấp`).
    - Rotate document codes (`CV 18`, `TB 45`, `GM 12`, `TTr 09`, `BC quý 2`, `QĐ 104`, `HĐ 22`), room names (`Phòng A1`, `Phòng B2`, `Hội trường C`, `sảnh tầng 2`, `Zoom`, `Google Meet`), and Vietnamese person names (`Lan`, `Minh`, `Hùng`, `Trang`, `Tuấn`, `Hương`, `Dũng`, `Thảo`).
    - Vary phrasing registers: brisk executive (`"Nộp gấp..."`), polite assistant (`"Dạ em nhắc sếp..."`), casual chat shorthand (`"chiều mai 3h họp p.B1 nha"`), multi-turn debounced (`"...\n---\n..."`), and occasional unaccented / minor typo variants (`"hop giao ban 9h thu 3 tuan sau"`).
-5. **Zero Leakage & Zero Duplicates:**
-   - Never copy or lightly paraphrase rows from `data/golden_eval.jsonl` (compiler rejects exact matches and token Jaccard >= 0.85).
+5. **Zero Leakage & Anti-Template Gates:**
+   - Never copy or lightly paraphrase `data/golden_eval.jsonl` (compiler rejects exact matches and token Jaccard >= 0.85).
    - Every `user_text` (normalized) and `id` must be 100% unique.
-   - Avoid reusing the exact same sentence frame more than 2–3 times across the whole dataset.
+   - Compiler rejects `> 2` digit-masked duplicates and enforces `masked_unique_4gram_ratio >= 0.35`.
 
 ---
 
