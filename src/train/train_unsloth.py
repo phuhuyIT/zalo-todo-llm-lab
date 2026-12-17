@@ -130,12 +130,14 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     from trl import SFTConfig, SFTTrainer
 
     max_seq_length = int(config["max_seq_length"])
+    print(f"Loading 4-bit base model {spec.repo_id} (max_seq_length={max_seq_length})...", flush=True)
     model, tokenizer = FastLanguageModel.from_pretrained(
         model_name=spec.repo_id,
         max_seq_length=max_seq_length,
         load_in_4bit=bool(config.get("load_in_4bit", True)),
         dtype=None,
     )
+    print(f"Attaching QLoRA adapter (r={config['lora_r']}, alpha={config['lora_alpha']})...", flush=True)
     model = FastLanguageModel.get_peft_model(
         model,
         r=int(config["lora_r"]),
@@ -145,6 +147,7 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
         use_gradient_checkpointing=config.get("use_gradient_checkpointing", "unsloth"),
         random_state=int(config.get("seed", 42)),
     )
+    print(f"Formatting and checking token lengths for train split ({config['train_path']})...", flush=True)
     train_raw = load_dataset("json", data_files=str(config["train_path"]), split="train")
     train_texts = rows_to_texts([dict(row) for row in train_raw], spec, tokenizer)
     train_texts, dropped_train, train_lengths = _filter_by_length(train_texts, tokenizer, max_seq_length)
@@ -154,6 +157,7 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     eval_dataset = None
     val_path = config.get("val_path")
     if val_path and Path(str(val_path)).exists() and Path(str(val_path)).stat().st_size > 0:
+        print(f"Formatting and checking token lengths for val split ({val_path})...", flush=True)
         val_raw = load_dataset("json", data_files=str(val_path), split="train")
         val_texts = rows_to_texts([dict(row) for row in val_raw], spec, tokenizer)
         val_texts, dropped_val, val_lengths = _filter_by_length(val_texts, tokenizer, max_seq_length)
@@ -179,10 +183,13 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     }
     sft_kwargs.update(_warmup_kwargs(SFTConfig, float(config.get("warmup_ratio", 0.0))))
     sft_params = inspect.signature(SFTConfig.__init__).parameters
+    if "logging_first_step" in sft_params:
+        sft_kwargs["logging_first_step"] = True
     if config.get("save_total_limit") is not None and "save_total_limit" in sft_params:
         sft_kwargs["save_total_limit"] = int(config["save_total_limit"])
     if eval_dataset is not None:
         sft_kwargs.update(_eval_kwargs(SFTConfig, config))
+    print("Initializing SFTTrainer and tokenizing dataset...", flush=True)
     trainer = SFTTrainer(
         model=model,
         tokenizer=tokenizer,
@@ -192,14 +199,22 @@ def _train(config: dict[str, Any], spec: ModelSpec) -> None:
     )
     if config.get("train_on_responses_only", True):
         instruction_part, response_part = response_markers(spec)
+        print("Masking loss to assistant tool-call responses...", flush=True)
         trainer = train_on_responses_only(
             trainer,
             instruction_part=instruction_part,
             response_part=response_part,
         )
+    print(
+        f"Starting training on {len(text_dataset)} train samples"
+        + (f" and {len(eval_dataset)} val samples" if eval_dataset is not None else "")
+        + f" for {config['num_train_epochs']} epochs...",
+        flush=True,
+    )
     trainer.train()
     output = Path(str(config.get("output_dir", "outputs/qlora")))
     output.mkdir(parents=True, exist_ok=True)
+    print(f"Saving LoRA adapter and tokenizer to {output / 'lora'}...", flush=True)
     model.save_pretrained(output / "lora")
     tokenizer.save_pretrained(output / "lora")
 
@@ -222,7 +237,8 @@ def _report_lengths(split: str, lengths: list[int], dropped: int, max_seq_length
     median = ordered[len(ordered) // 2]
     print(
         f"{split} tokens: min={ordered[0]} median={median} max={ordered[-1]} "
-        f"limit={max_seq_length} dropped={dropped}/{len(lengths)}"
+        f"limit={max_seq_length} dropped={dropped}/{len(lengths)}",
+        flush=True,
     )
     kept = len(lengths) - dropped
     if kept == 0 or dropped / len(lengths) > 0.05:

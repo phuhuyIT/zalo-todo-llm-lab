@@ -1207,8 +1207,15 @@ def test_colab_notebook_targets_qwen3_8b_pipeline() -> None:
     sources = ["".join(cell.get("source") or []) for cell in nb.get("cells") or []]
     joined = "\n".join(sources)
     assert nb["nbformat"] == 4
-    assert any("src.dataset.compile_agent_data" in src and "--min-count" in src for src in sources)
-    assert any("src.train.train_unsloth" in src and "qwen3-8b" in src for src in sources)
-    assert any("src.eval.run_eval" in src and "qwen3-8b" in src and "--compare-base" in src for src in sources)
-    assert any("src.export.export_gguf" in src and "qwen3-8b" in src for src in sources)
+    expected_modules = (
+        ("src.dataset.compile_agent_data", "--min-count"),
+        ("src.train.train_unsloth", "qwen3-8b"),
+        ("src.eval.run_eval", "--compare-base"),
+        ("src.export.export_gguf", "qwen3-8b"),
+    )
+    for module, marker in expected_modules:
+        matching = [src for src in sources if module in src and marker in src]
+        assert matching, f"Missing cell for {module}"
+        assert any("!" in src and f"python -u -m {module}" in src for src in matching)
+        assert all("subprocess.run(" not in src for src in matching)
     assert "/content/drive/MyDrive/zalo-todo-models/qwen3-8b-qlora" in joined
